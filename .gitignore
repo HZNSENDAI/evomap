@@ -1,0 +1,47 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.venv/
+.uv/
+
+# Environment
+.env
+*.env.local
+
+# Data (never commit raw data or model weights)
+data/
+*.parquet
+*.arrow
+*.pdf
+models/
+
+# Notebooks checkpoints
+.ipynb_checkpoints/
+notebooks/.ipynb_checkpoints/
+
+# Test artifacts
+.coverage
+htmlcov/
+.pytest_cache/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Docker volumes (if mounted locally)
+neo4j_data/
+qdrant_data/
+postgres_data/
+grafana_data/
+
+# Airflow
+airflow/logs/
+airflow/plugins/
