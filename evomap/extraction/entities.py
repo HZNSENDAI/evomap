@@ -1,9 +1,10 @@
 """
 Two-pass entity extraction:
-  Pass 1 — spaCy NER (fast, no API cost) → catches named entities, orgs, persons
-  Pass 2 — LLM structured extraction (Anthropic) → catches concepts, methods, datasets
+  Pass 1 — spaCy NER (fast, no API cost) → named entities, orgs, persons
+  Pass 2 — LLM structured extraction     → concepts, methods, datasets
 
-Results are deduplicated and normalized before graph insertion.
+The LLM pass accepts any LLMProvider: local Ollama (Gemma/Qwen) for low cost,
+or Anthropic/DeepSeek when higher quality is needed.
 """
 
 from __future__ import annotations
@@ -14,9 +15,9 @@ import re
 from typing import Any
 
 import spacy
-from anthropic import AsyncAnthropic
 
-from ..core.schema import Entity, EntityType, SourceType
+from ..core.schema import Entity, EntityType
+from ..llm.providers import LLMProvider
 
 logger = logging.getLogger(__name__)
 
@@ -42,40 +43,33 @@ Text:
 {text}
 </text>
 
-Return ONLY valid JSON. No markdown, no explanation."""
+Return ONLY valid JSON array. No markdown, no explanation, no trailing text."""
 
 
 class EntityExtractor:
     def __init__(
         self,
-        anthropic_client: AsyncAnthropic,
+        llm: LLMProvider,
         spacy_model: str = "en_core_web_sm",
-        llm_model: str = "claude-haiku-4-5-20251001",  # cheapest for extraction
     ) -> None:
-        self._llm = anthropic_client
+        self._llm = llm
         self._nlp = spacy.load(spacy_model)
-        self._llm_model = llm_model
 
     async def extract(
         self, text: str, source_id: str, use_llm: bool = True
     ) -> list[Entity]:
-        """Extract entities using both passes, deduplicate, return merged list."""
+        """Two-pass extraction with deduplication. Returns merged entity list."""
         entities: dict[str, Entity] = {}
 
-        # Pass 1: spaCy (synchronous, fast)
         for ent in self._spacy_extract(text, source_id):
-            key = ent.canonical_name
-            if key not in entities:
-                entities[key] = ent
+            entities.setdefault(ent.canonical_name, ent)
 
-        # Pass 2: LLM (async, higher quality for domain concepts)
         if use_llm and len(text) > 100:
             for ent in await self._llm_extract(text, source_id):
                 key = ent.canonical_name
                 if key not in entities:
                     entities[key] = ent
                 else:
-                    # LLM description wins if longer/richer
                     existing = entities[key]
                     if len(ent.description) > len(existing.description):
                         entities[key] = ent.model_copy(
@@ -103,21 +97,21 @@ class EntityExtractor:
         return results
 
     async def _llm_extract(self, text: str, source_id: str) -> list[Entity]:
-        # Truncate to avoid token limits; keep first 3000 chars
         truncated = text[:3000] if len(text) > 3000 else text
         try:
-            response = await self._llm.messages.create(
-                model=self._llm_model,
-                max_tokens=2048,
+            raw = await self._llm.complete(
                 messages=[{
                     "role": "user",
                     "content": LLM_EXTRACTION_PROMPT.format(text=truncated),
                 }],
+                max_tokens=2048,
             )
-            raw = response.content[0].text.strip()
             data: list[dict[str, Any]] = json.loads(raw)
-        except (json.JSONDecodeError, IndexError, Exception) as e:
-            logger.warning("LLM extraction failed for source %s: %s", source_id, e)
+        except (json.JSONDecodeError, Exception) as e:
+            logger.warning(
+                "LLM extraction failed (model=%s, source=%s): %s",
+                self._llm.model_name, source_id, e,
+            )
             return []
 
         results = []
@@ -141,7 +135,7 @@ class EntityExtractor:
 
 
 def _canonicalize(name: str) -> str:
-    """Normalize entity name for deduplication: lowercase, strip punctuation, collapse whitespace."""
+    """Normalize entity name: lowercase, strip punctuation, collapse whitespace."""
     name = name.lower().strip()
     name = re.sub(r"[^\w\s-]", "", name)
     name = re.sub(r"\s+", "_", name)

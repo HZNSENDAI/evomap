@@ -193,6 +193,20 @@ class GraphEngine:
                 reason=reason,
             )
 
+    async def reinforce_entity(self, entity_id: UUID, boost: float = 0.1) -> None:
+        """Boost importance when entity is accessed; prevents decay of active nodes."""
+        async with self.session() as s:
+            await s.run(
+                """
+                MATCH (e:Entity {id: $id})
+                SET e.importance = min(1.0, e.importance + $boost),
+                    e.last_accessed = $now
+                """,
+                id=str(entity_id),
+                boost=boost,
+                now=datetime.utcnow().isoformat(),
+            )
+
     async def graph_stats(self) -> dict:
         async with self.session() as s:
             result = await s.run(

@@ -3,7 +3,9 @@ Relationship extraction between entities found in a document chunk.
 
 Two passes:
   1. Co-occurrence heuristic — entities in the same sentence get a weak RELATED_TO edge
-  2. LLM structured extraction — for sentence pairs with high entity density
+  2. LLM structured extraction — for chunks with high entity density
+
+Accepts any LLMProvider: local Ollama for cost efficiency, or cloud model for quality.
 """
 
 from __future__ import annotations
@@ -11,11 +13,9 @@ from __future__ import annotations
 import json
 import logging
 import re
-from uuid import UUID
-
-from anthropic import AsyncAnthropic
 
 from ..core.schema import Entity, Relationship, RelationType, SourceType
+from ..llm.providers import LLMProvider
 
 logger = logging.getLogger(__name__)
 
@@ -40,13 +40,8 @@ Return a JSON array. Only include relationships with confidence >= 0.6. No markd
 
 
 class RelationExtractor:
-    def __init__(
-        self,
-        llm: AsyncAnthropic,
-        model: str = "claude-haiku-4-5-20251001",
-    ) -> None:
+    def __init__(self, llm: LLMProvider) -> None:
         self._llm = llm
-        self._model = model
 
     async def extract(
         self,
@@ -58,14 +53,10 @@ class RelationExtractor:
             return []
 
         relations: list[Relationship] = []
-
-        # Pass 1: co-occurrence (fast, no LLM cost)
         relations.extend(self._cooccurrence_relations(text, entities, source_id))
 
-        # Pass 2: LLM extraction (only if meaningful entity count)
         if len(entities) >= 3 and len(text) > 200:
-            llm_relations = await self._llm_relations(text, entities, source_id)
-            relations.extend(llm_relations)
+            relations.extend(await self._llm_relations(text, entities, source_id))
 
         return _deduplicate_relations(relations)
 
@@ -74,7 +65,6 @@ class RelationExtractor:
     ) -> list[Relationship]:
         """Entities co-occurring in the same sentence get a weak RELATED_TO edge."""
         sentences = re.split(r"(?<=[.!?])\s+", text)
-        entity_name_map = {e.canonical_name: e for e in entities}
         relations = []
 
         for sentence in sentences:
@@ -85,7 +75,6 @@ class RelationExtractor:
             ]
             if len(present) < 2:
                 continue
-            # Pair all entities in the sentence
             for i in range(len(present)):
                 for j in range(i + 1, len(present)):
                     a, b = present[i], present[j]
@@ -94,7 +83,7 @@ class RelationExtractor:
                             source_id=a.id,
                             target_id=b.id,
                             relation_type=RelationType.RELATED_TO,
-                            confidence=0.55,  # weak — co-occurrence only
+                            confidence=0.55,
                             source_type=SourceType.PAPER,
                             evidence=sentence[:100],
                         )
@@ -109,9 +98,7 @@ class RelationExtractor:
         entity_map = {e.name.lower(): e for e in entities}
 
         try:
-            response = await self._llm.messages.create(
-                model=self._model,
-                max_tokens=1024,
+            raw = await self._llm.complete(
                 messages=[{
                     "role": "user",
                     "content": RELATION_PROMPT.format(
@@ -119,20 +106,21 @@ class RelationExtractor:
                         entities=", ".join(entity_names),
                     ),
                 }],
+                max_tokens=1024,
             )
-            raw = response.content[0].text.strip()
             data: list[dict] = json.loads(raw)
         except Exception as e:
-            logger.warning("LLM relation extraction failed: %s", e)
+            logger.warning(
+                "LLM relation extraction failed (model=%s): %s",
+                self._llm.model_name, e,
+            )
             return []
 
         relations = []
         for item in data:
-            src_name = item.get("source", "").lower()
-            tgt_name = item.get("target", "").lower()
-            src_entity = entity_map.get(src_name)
-            tgt_entity = entity_map.get(tgt_name)
-            if not src_entity or not tgt_entity or src_entity.id == tgt_entity.id:
+            src = entity_map.get(item.get("source", "").lower())
+            tgt = entity_map.get(item.get("target", "").lower())
+            if not src or not tgt or src.id == tgt.id:
                 continue
             try:
                 rel_type = RelationType(item.get("relation", "RELATED_TO"))
@@ -141,8 +129,8 @@ class RelationExtractor:
 
             relations.append(
                 Relationship(
-                    source_id=src_entity.id,
-                    target_id=tgt_entity.id,
+                    source_id=src.id,
+                    target_id=tgt.id,
                     relation_type=rel_type,
                     confidence=float(item.get("confidence", 0.7)),
                     source_type=SourceType.PAPER,

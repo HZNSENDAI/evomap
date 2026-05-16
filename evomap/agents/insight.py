@@ -3,22 +3,26 @@ Multi-agent insight generation pipeline.
 
 Orchestrator spawns three specialist agents in sequence:
   1. HypothesisAgent  — proposes missing relationships between graph clusters
-  2. ValidationAgent  — retrieves evidence and scores each hypothesis
+  2. ValidationAgent  — retrieves evidence and scores each hypothesis (concurrent)
   3. SynthesisAgent   — writes accepted inferences back to graph with provenance
 
 All agent-generated nodes have entity_type=INFERRED and source_type=AGENT.
+
+Uses the high-level LLM provider (typically Claude Sonnet or DeepSeek-Reasoner)
+configured in LLMLayerConfig.insight — reasoning quality matters here.
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from uuid import uuid4
-
-from anthropic import AsyncAnthropic
 
 from ..core.graph import GraphEngine
 from ..core.schema import Entity, EntityType, Relationship, RelationType, SourceType
+from ..llm.providers import LLMProvider
 from ..search.hybrid import HybridSearchEngine, SearchConfig
 
 logger = logging.getLogger(__name__)
@@ -32,7 +36,7 @@ class Hypothesis:
     proposed_relation: str
     rationale: str
     confidence: float = 0.0
-    evidence: list[str] | None = None
+    evidence: list[str] = field(default_factory=list)
     accepted: bool = False
 
 
@@ -63,30 +67,17 @@ Retrieved evidence:
 Score the confidence (0.0-1.0) that this relationship is valid based on the evidence.
 Respond as JSON: {{"confidence": 0.0, "explanation": "..."}}"""
 
-SYNTHESIS_PROMPT = """\
-Synthesize a 2-3 sentence insight connecting these two concepts:
-
-Source: {source} ({source_desc})
-Target: {target} ({target_desc})
-Relationship: {relation}
-Evidence: {evidence}
-
-Write a concise insight that would help an ML researcher understand this connection.
-Be specific and technical. No hedging."""
-
 
 class InsightOrchestrator:
     def __init__(
         self,
         graph: GraphEngine,
         search: HybridSearchEngine,
-        llm: AsyncAnthropic,
-        model: str = "claude-sonnet-4-6",
+        llm: LLMProvider,
     ) -> None:
         self._graph = graph
         self._search = search
         self._llm = llm
-        self._model = model
 
     async def run_insight_cycle(
         self,
@@ -95,40 +86,34 @@ class InsightOrchestrator:
         top_k: int = 5,
     ) -> list[Hypothesis]:
         """Full hypothesis → validate → synthesize cycle."""
-        # Retrieve entity clusters
         cfg = SearchConfig(top_k=top_k, graph_hops=0)
         cluster_a = await self._search.search(cluster_a_query, cfg)
         cluster_b = await self._search.search(cluster_b_query, cfg)
 
-        cluster_a_names = [r.name for r in cluster_a]
-        cluster_b_names = [r.name for r in cluster_b]
+        hypotheses = await self._generate_hypotheses(
+            [r.name for r in cluster_a],
+            [r.name for r in cluster_b],
+        )
+        logger.info("Generated %d hypotheses (model=%s)", len(hypotheses), self._llm.model_name)
 
-        # Phase 1: Hypothesis generation
-        hypotheses = await self._generate_hypotheses(cluster_a_names, cluster_b_names)
-        logger.info("Generated %d hypotheses", len(hypotheses))
-
-        # Phase 2: Validation (concurrent)
-        import asyncio
         validated = await asyncio.gather(*[
             self._validate_hypothesis(h) for h in hypotheses
         ])
 
-        # Phase 3: Synthesis and graph write for accepted hypotheses
         accepted = [h for h in validated if h.accepted]
         for h in accepted:
             await self._write_insight_to_graph(h)
 
-        logger.info("Accepted %d/%d hypotheses, wrote to graph", len(accepted), len(hypotheses))
+        logger.info(
+            "Accepted %d/%d hypotheses, wrote to graph",
+            len(accepted), len(hypotheses),
+        )
         return list(validated)
 
     async def _generate_hypotheses(
         self, cluster_a: list[str], cluster_b: list[str]
     ) -> list[Hypothesis]:
-        import json
-
-        response = await self._llm.messages.create(
-            model=self._model,
-            max_tokens=1024,
+        raw = await self._llm.complete(
             messages=[{
                 "role": "user",
                 "content": HYPOTHESIS_PROMPT.format(
@@ -136,10 +121,12 @@ class InsightOrchestrator:
                     cluster_b=", ".join(cluster_b),
                 ),
             }],
+            max_tokens=1024,
         )
         try:
-            data = json.loads(response.content[0].text.strip())
+            data = json.loads(raw)
         except Exception:
+            logger.warning("Hypothesis generation returned invalid JSON")
             return []
 
         return [
@@ -154,9 +141,6 @@ class InsightOrchestrator:
         ]
 
     async def _validate_hypothesis(self, h: Hypothesis) -> Hypothesis:
-        import json
-
-        # Retrieve evidence via search
         evidence_results = await self._search.search(
             f"{h.source_entity} {h.target_entity}",
             SearchConfig(top_k=3, graph_hops=1),
@@ -165,9 +149,7 @@ class InsightOrchestrator:
             f"- {r.name}: {r.description}" for r in evidence_results
         )
 
-        response = await self._llm.messages.create(
-            model=self._model,
-            max_tokens=256,
+        raw = await self._llm.complete(
             messages=[{
                 "role": "user",
                 "content": VALIDATION_PROMPT.format(
@@ -178,9 +160,10 @@ class InsightOrchestrator:
                     evidence=evidence_text or "No direct evidence found.",
                 ),
             }],
+            max_tokens=256,
         )
         try:
-            result = json.loads(response.content[0].text.strip())
+            result = json.loads(raw)
             h.confidence = float(result.get("confidence", 0.0))
             h.evidence = [evidence_text]
             h.accepted = h.confidence >= 0.65
@@ -191,10 +174,13 @@ class InsightOrchestrator:
         return h
 
     async def _write_insight_to_graph(self, h: Hypothesis) -> None:
-        """Persist accepted hypothesis as INFERRED entity + relationship."""
+        """Persist accepted hypothesis as INFERRED entity."""
         insight_entity = Entity(
             name=f"Insight: {h.source_entity} → {h.target_entity}",
-            canonical_name=f"insight_{h.source_entity}_{h.target_entity}".lower().replace(" ", "_"),
+            canonical_name=(
+                f"insight_{h.source_entity}_{h.target_entity}"
+                .lower().replace(" ", "_")
+            ),
             entity_type=EntityType.INFERRED,
             description=h.rationale,
             confidence=h.confidence,
