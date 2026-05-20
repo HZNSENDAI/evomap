@@ -105,13 +105,24 @@ class HybridSearchEngine:
             filters = Filter(
                 must=[FieldCondition(key="entity_type", match=MatchValue(value=cfg.entity_type_filter.value))]
             )
-        results = await self._qdrant.search(
-            collection_name=COLLECTION_NAME,
-            query_vector=query_emb,
-            limit=cfg.top_k * 2,  # over-fetch before fusion
-            query_filter=filters,
-            with_payload=True,
-        )
+        # qdrant-client ≥1.10 uses query_points(); older versions use search()
+        try:
+            qr = await self._qdrant.query_points(
+                collection_name=COLLECTION_NAME,
+                query=query_emb,
+                limit=cfg.top_k * 2,
+                query_filter=filters,
+                with_payload=True,
+            )
+            results = qr.points
+        except AttributeError:
+            results = await self._qdrant.search(
+                collection_name=COLLECTION_NAME,
+                query_vector=query_emb,
+                limit=cfg.top_k * 2,
+                query_filter=filters,
+                with_payload=True,
+            )
         return results
 
     async def _sparse_search(self, query: str, cfg: SearchConfig) -> list[dict]:

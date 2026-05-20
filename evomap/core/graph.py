@@ -108,7 +108,8 @@ class GraphEngine:
                     r.source_type = $source_type,
                     r.valid_from = $valid_from
                 ON MATCH SET
-                    r.confidence = min(1.0, r.confidence + 0.05),
+                    r.confidence = CASE WHEN r.confidence + 0.05 > 1.0 THEN 1.0
+                                        ELSE r.confidence + 0.05 END,
                     r.evidence = CASE WHEN $evidence <> '' THEN $evidence ELSE r.evidence END
                 """,
                 source_id=str(rel.source_id),

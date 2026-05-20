@@ -78,7 +78,7 @@ def from_env() -> LLMLayerConfig:
         extraction=_build_provider(
             "EXTRACTION_LLM_BACKEND", "EXTRACTION_LLM_MODEL",
             default_backend="ollama",
-            default_model="gemma3:27b",
+            default_model="gemma4:31b",
             json_mode=True,  # entity/relation extraction always outputs JSON
         ),
         synthesis=_build_provider(
